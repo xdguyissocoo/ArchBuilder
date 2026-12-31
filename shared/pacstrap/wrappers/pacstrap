@@ -1,0 +1,219 @@
+#!/bin/bash
+# proot-native pacstrap wrapper:
+#   1. Parallel native prefetch of packages + sync dbs into toolroot cache
+#   2. Native tar/zstd bootstrap of pacman+bash into target root (no qemu extraction)
+#   3. One real pacman install inside target via host chroot broker (hooks & scriptlets run)
+pacman_config=""
+copymirrorlist=0
+while getopts ':C:cDGMNPU' flag; do
+    case $flag in
+        C) pacman_config="$OPTARG" ;;
+        c) ;; # cache is always used/shared
+        D) ;; # keep deps on
+        G) ;; # keyring handled below
+        M) copymirrorlist=1 ;;
+        N) ;; # namespaces handled via broker proot
+        P) ;; # handled via config copy below
+        U) ;; # handled via file extension detection
+        :) echo "pacstrap: option requires an argument -- $OPTARG" >&2; exit 1 ;;
+        ?) echo "pacstrap: invalid option -- $OPTARG" >&2; exit 1 ;;
+    esac
+done
+shift $(( OPTIND - 1 ))
+if (( $# < 1 )); then
+    echo "usage: pacstrap [options] root package [package...]" >&2
+    exit 1
+fi
+newroot="$(realpath -m -- "$1")"
+shift
+[[ -n "$pacman_config" ]] || pacman_config="/etc/pacman.conf"
+
+# Host native ARM64 tools (run natively without qemu inside proot)
+HBIN=/data/user/0/ai.antigem/files/usr/bin
+HLIB=/data/user/0/ai.antigem/files/usr/lib
+HTAR="$HBIN/tar"; HZSTD="$HBIN/zstd"; HCURL="$HBIN/curl"
+HTAR_OK=1; HZSTD_OK=1; HCURL_OK=1
+[[ -x "$HTAR" ]] || HTAR_OK=0
+[[ -x "$HZSTD" ]] || HZSTD_OK=0
+[[ -x "$HCURL" ]] || HCURL_OK=0
+hzstd() { if (( HZSTD_OK )); then env LD_LIBRARY_PATH="$HLIB" "$HZSTD" "$@"; else /usr/bin/zstd "$@"; fi; }
+htar()  { if (( HTAR_OK )); then env LD_LIBRARY_PATH="$HLIB" "$HTAR" "$@"; else /usr/bin/tar "$@"; fi; }
+hcurl() { if (( HCURL_OK )); then env LD_LIBRARY_PATH="$HLIB" "$HCURL" "$@"; else /usr/bin/curl "$@"; fi; }
+export -f hzstd htar hcurl
+export HLIB HZSTD HTAR HCURL HZSTD_OK HTAR_OK HCURL_OK
+
+mkdir -p "$newroot" "$newroot/dev" "$newroot/proc" "$newroot/sys" "$newroot/run" "$newroot/tmp"
+chmod 1777 "$newroot/tmp"
+mkdir -p "$newroot/etc/pacman.d" "$newroot/var/cache/pacman/pkg" "$newroot/var/lib/pacman/sync"
+
+if (( copymirrorlist )); then
+    cp -L /etc/pacman.d/mirrorlist "$newroot/etc/pacman.d/mirrorlist" 2>/dev/null || true
+fi
+rm -f "$newroot/etc/resolv.conf"
+cp -L /etc/resolv.conf "$newroot/etc/resolv.conf" 2>/dev/null || true
+
+clean_conf="$newroot/etc/pacman.conf.pacstrap"
+sed -e '/^[[:space:]]*HookDir[[:space:]]*=/d' \
+    -e '/^[[:space:]]*CacheDir[[:space:]]*=/d' \
+    -e '/^[[:space:]]*DBPath[[:space:]]*=/d' \
+    -e '/^[[:space:]]*SigLevel[[:space:]]*=/d' \
+    -e '/^[[:space:]]*ParallelDownloads[[:space:]]*=/d' \
+    -e '/^[[:space:]]*DownloadUser[[:space:]]*=/d' \
+    -e '/^\[options\]/a SigLevel = Never\nParallelDownloads = 10\nDownloadUser = root\nCacheDir = \/var\/cache\/pacman\/pkg' \
+    "$pacman_config" > "$clean_conf"
+
+repo_pkgs=()
+file_pkgs=()
+for p in "$@"; do
+    case "$p" in
+        *.pkg.tar.*) file_pkgs+=("$p") ;;
+        *) [[ -n "$p" ]] && repo_pkgs+=("$p") ;;
+    esac
+done
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/bin:/bin"
+real_dbpath=$(pacman-conf --config "$clean_conf" DBPath 2>/dev/null || echo /var/lib/pacman)
+[[ -n "$real_dbpath" ]] || real_dbpath=/var/lib/pacman
+real_dbpath="${real_dbpath%/}"
+real_sync_dir="$real_dbpath/sync"
+mkdir -p "$real_sync_dir"
+
+# Refresh outer core/extra/multilib sync DBs natively via curl (fast)
+if (( HCURL_OK )); then
+    srv=$(grep -E '^[[:space:]]*Server' /etc/pacman.d/mirrorlist 2>/dev/null | head -1 | sed -E 's/^[^=]*=[[:space:]]*//')
+    [[ -n "$srv" ]] || srv="https://singapore.mirror.pkgbuild.com/\$repo/os/\$arch"
+    for r in core extra; do
+        rurl="${srv//\$repo/$r}"; rurl="${rurl//\$arch/x86_64}/$r.db"
+        if [ ! -s "$real_sync_dir/$r.db" ] || [ -n "$(find "$real_sync_dir/$r.db" -mmin +720 2>/dev/null)" ]; then
+            ( hcurl -fsSL --connect-timeout 15 --max-time 180 -o "$real_sync_dir/$r.db.part" "$rurl" && mv -f "$real_sync_dir/$r.db.part" "$real_sync_dir/$r.db" ) &
+        fi
+    done
+    wait
+fi
+
+# Use an empty local DB (sync DBs symlinked) so pacman -Sp lists the ENTIRE
+# dependency closure, including packages already installed in toolroot.
+tool_cache=/var/cache/pacman/pkg
+mkdir -p "$tool_cache"
+empty_db=$(mktemp -d /tmp/pacstrap-emptydb.XXXXXX)
+empty_cache=$(mktemp -d /tmp/pacstrap-emptycache.XXXXXX)
+mkdir -p "$empty_db/local"
+ln -s "$real_sync_dir" "$empty_db/sync"
+url_list=$(mktemp /tmp/pacstrap-urls.XXXXXX)
+if (( ${#repo_pkgs[@]} > 0 )); then
+    echo "==> pacstrap [proot]: resolving complete package dependency closure"
+    pacman --config "$clean_conf" --dbpath "$empty_db" --cachedir "$empty_cache" -Sp --noconfirm -- "${repo_pkgs[@]}" </dev/null 2>/tmp/pacstrap-sp.log | \
+        grep -E '^(https?|file)://.+\.pkg\.tar\.' > "$url_list" || true
+    if (( $(wc -l < "$url_list") == 0 )); then
+        echo "pacstrap: warning: dependency URL resolution returned 0 packages:" >&2
+        tail -15 /tmp/pacstrap-sp.log >&2
+    fi
+fi
+rm -rf "$empty_db"
+
+if (( $(wc -l < "$url_list") > 0 )); then
+    nurls=$(wc -l < "$url_list")
+    echo "==> pacstrap [proot]: prefetching $nurls package(s) into cache (parallel)"
+    hcurl --version >/dev/null 2>&1 && HAVE_HCURL=1 || HAVE_HCURL=0
+    export tool_cache
+    cat "$url_list" | xargs -P 12 -I {} bash -c '
+        url="$1"
+        fn="${url##*/}"
+        dest="$tool_cache/$fn"
+        if [ -s "$dest" ]; then exit 0; fi
+        tmp="$dest.part.$$"
+        if [ "${url#file://}" != "$url" ]; then
+            cp -f "${url#file://}" "$tmp" 2>/dev/null && mv -f "$tmp" "$dest"
+        else
+            hcurl -fsSL --connect-timeout 20 --max-time 900 --retry 4 --retry-delay 2 -o "$tmp" "$url" && mv -f "$tmp" "$dest" || rm -f "$tmp"
+        fi
+    ' _ {}
+fi
+rm -f "$url_list"
+
+# Refresh sync dbs natively into $newroot/var/lib/pacman/sync so inner pacman -S needs no -y download
+first_server=$(grep -E '^[[:space:]]*Server' "$newroot/etc/pacman.d/mirrorlist" 2>/dev/null | head -1 | sed -E 's/^[^=]*=[[:space:]]*//')
+repos=$(pacman-conf --config "$clean_conf" --repo-list 2>/dev/null || printf 'core\nextra\n')
+for r in $repos; do
+    case "$r" in core|extra|multilib) ;; *) continue ;; esac
+    url="${first_server//\$repo/$r}"; url="${url//\$arch/x86_64}/$r.db"
+    ( cd "$newroot/var/lib/pacman/sync" && hcurl -fsSL --connect-timeout 15 --max-time 120 -o "$r.db" "$url" 2>/dev/null ) &
+done
+wait
+
+# Phase 1: native bootstrap of pacman + bash + coreutils + filesystem into $newroot via tar/zstd
+boot_pkgs=(pacman bash coreutils filesystem)
+empty_boot_db=$(mktemp -d /tmp/pacstrap-bootdb.XXXXXX)
+mkdir -p "$empty_boot_db/local"
+ln -s "$real_sync_dir" "$empty_boot_db/sync"
+empty_boot_cache=$(mktemp -d /tmp/pacstrap-bootcache.XXXXXX)
+boot_urls=$(pacman --config "$clean_conf" --dbpath "$empty_boot_db" --cachedir "$empty_boot_cache" -Sp --noconfirm -- "${boot_pkgs[@]}" </dev/null 2>/dev/null | grep -E '\.pkg\.tar\.' || true)
+rm -rf "$empty_boot_cache" "$empty_boot_db"
+boot_files=()
+boot_dl_list=$(mktemp /tmp/pacstrap-booturls.XXXXXX)
+for u in $boot_urls; do
+    fn="${u##*/}"
+    if [[ -f "$tool_cache/$fn" ]]; then
+        boot_files+=("$tool_cache/$fn")
+    else
+        echo "$u" >> "$boot_dl_list"
+    fi
+done
+if [[ -s "$boot_dl_list" ]]; then
+    cat "$boot_dl_list" | xargs -P 12 -I {} bash -c '
+        url="$1"; fn="${url##*/}"; dest="$tool_cache/$fn"; tmp="$dest.part.$$"
+        hcurl -fsSL --connect-timeout 20 --max-time 900 --retry 4 -o "$tmp" "$url" && mv -f "$tmp" "$dest"
+    ' _ {}
+    for u in $(cat "$boot_dl_list"); do
+        fn="${u##*/}"
+        [[ -f "$tool_cache/$fn" ]] && boot_files+=("$tool_cache/$fn")
+    done
+fi
+rm -f "$boot_dl_list"
+
+echo "==> pacstrap [proot]: native bootstrap extraction (${#boot_files[@]} archives) -> $newroot"
+for bf in "${boot_files[@]}"; do
+    hzstd -dc "$bf" | htar -xf - -C "$newroot" --no-same-owner --numeric-owner \
+        --exclude='.PKGINFO' --exclude='.MTREE' --exclude='.BUILDINFO' --exclude='.INSTALL' 2>/dev/null || true
+done
+
+# Ensure inner root can execute pacman and has config
+if [[ ! -x "$newroot/usr/bin/pacman" ]]; then
+    echo "pacstrap: bootstrap failed to provide /usr/bin/pacman in $newroot" >&2
+    exit 1
+fi
+cp "$clean_conf" "$newroot/etc/pacman.conf"
+rm -f "$clean_conf"
+# Also ensure host wrapper tools exist inside target in case customize scripts call chroot
+mkdir -p "$newroot/usr/local/bin"
+cp -f /usr/local/bin/proot-exec "$newroot/usr/local/bin/" 2>/dev/null || true
+
+# Stage local package files into target
+local_stage=()
+for fp in "${file_pkgs[@]}"; do
+    base="$(basename -- "$fp")"
+    cp -f -- "$fp" "$newroot/tmp/$base"
+    local_stage+=( "/tmp/$base" )
+done
+
+echo "==> pacstrap [proot]: installing packages inside chroot (single pacman transaction, hooks enabled)"
+export PROOT_EXTRA_BINDS="/var/cache/pacman/pkg:/var/cache/pacman/pkg"
+if (( ${#local_stage[@]} > 0 && ${#repo_pkgs[@]} > 0 )); then
+    cmd_str="pacman --config /etc/pacman.conf --noconfirm --disable-sandbox --disable-download-timeout --overwrite='*' -S ${repo_pkgs[*]@Q} && pacman --config /etc/pacman.conf --noconfirm --disable-sandbox --disable-download-timeout -U ${local_stage[*]@Q}"
+    PROOT_CHROOT_CWD="/" PROOT_CHROOT_USERSPEC="" /usr/local/bin/proot-exec "$newroot" /bin/bash -c "$cmd_str"
+    rc=$?
+elif (( ${#local_stage[@]} > 0 )); then
+    PROOT_CHROOT_CWD="/" PROOT_CHROOT_USERSPEC="" /usr/local/bin/proot-exec "$newroot" \
+        /usr/bin/pacman --config /etc/pacman.conf --noconfirm --disable-sandbox --disable-download-timeout -U "${local_stage[@]}"
+    rc=$?
+else
+    PROOT_CHROOT_CWD="/" PROOT_CHROOT_USERSPEC="" /usr/local/bin/proot-exec "$newroot" \
+        /usr/bin/pacman --config /etc/pacman.conf --noconfirm --disable-sandbox --disable-download-timeout \
+        --overwrite='*' -S "${repo_pkgs[@]}"
+    rc=$?
+fi
+unset PROOT_EXTRA_BINDS
+if (( ${#local_stage[@]} > 0 )); then
+    rm -f "${local_stage[@]/#/$newroot}" 2>/dev/null || true
+fi
+exit "$rc"

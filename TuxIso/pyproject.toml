@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tuxiso"
+version = "1.0.0"
+description = "Build bootable Arch Linux ISOs from archiso profiles — desktop GUI and CLI"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {file = "LICENSE"}
+authors = [{name = "xdguyissocoo"}]
+keywords = ["archlinux", "archiso", "iso", "mkarchiso", "linux"]
+classifiers = [
+    "Environment :: X11 Applications",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Systems Administration",
+]
+
+[project.scripts]
+tuxiso = "tuxiso.cli:main"
+tuxiso-gui = "tuxiso.gui:main"
+
+[tool.setuptools.packages.find]
+include = ["tuxiso*"]
+
+[tool.setuptools.package-data]
+tuxiso = ["../assets/tuxiso.svg"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <AssemblyName>WinArch</AssemblyName>
+    <RootNamespace>WinArch</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>assets/app.ico</ApplicationIcon>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>5</LangVersion>
+    <Version>1.0.0</Version>
+    <Company>xdguyissocoo</Company>
+    <Product>WinArch</Product>
+    <Description>Native Windows GUI and CLI builder for ArchISO profiles</Description>
+    <Copyright>Copyright (c) 2026 xdguyissocoo</Copyright>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="build.bat" />
+    <None Include="build.sh" />
+    <None Include="build.ps1" />
+    <None Include="README.md" />
+    <None Include="LICENSE" />
+  </ItemGroup>
+</Project>

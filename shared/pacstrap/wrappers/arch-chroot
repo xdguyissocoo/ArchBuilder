@@ -1,0 +1,34 @@
+#!/bin/bash
+# proot-native arch-chroot wrapper (replaces /usr/bin/arch-chroot)
+keepresolvconf=0
+userspec=""
+while getopts ':hSNu:r' flag; do
+    case $flag in
+        h) echo "usage: arch-chroot [options] chroot-dir [command] [arguments...]"; exit 0 ;;
+        S) echo "arch-chroot: systemd mode unsupported in proot, using offline mode" >&2 ;;
+        N) ;; # namespaces already isolated per-chroot via broker proot
+        u) userspec="$OPTARG" ;;
+        r) keepresolvconf=1 ;;
+        :) echo "arch-chroot: option requires an argument -- $OPTARG" >&2; exit 1 ;;
+        ?) echo "arch-chroot: invalid option -- $OPTARG" >&2; exit 1 ;;
+    esac
+done
+shift $(( OPTIND - 1 ))
+(( $# )) || { echo "arch-chroot: No chroot directory specified" >&2; exit 1; }
+chrootdir="$(realpath -e -- "$1")" || exit 1
+shift
+if (( ! $# )); then
+    if [[ -x "$chrootdir/bin/bash" ]]; then set -- /bin/bash -i; else set -- /bin/sh -i; fi
+fi
+
+if (( ! keepresolvconf )); then
+    mkdir -p "$chrootdir/etc"
+    rm -f "$chrootdir/etc/resolv.conf"
+    cp -L /etc/resolv.conf "$chrootdir/etc/resolv.conf" 2>/dev/null || true
+fi
+cp -L /etc/resolv.conf "$chrootdir/etc/resolv.conf" 2>/dev/null || true
+
+export SHELL=/bin/bash SYSTEMD_IN_CHROOT=1
+export PROOT_CHROOT_CWD="/root"
+export PROOT_CHROOT_USERSPEC="$userspec"
+exec /usr/local/bin/proot-exec "$chrootdir" "$@"

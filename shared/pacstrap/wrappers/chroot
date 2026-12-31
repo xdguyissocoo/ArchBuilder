@@ -1,0 +1,35 @@
+#!/bin/bash
+# proot-native chroot wrapper: delegates non-root chroots to host broker
+userspec=""
+args=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --userspec=*) userspec="${1#*=}"; shift ;;
+        --userspec) userspec="$2"; shift 2 ;;
+        --groups=*) shift ;;
+        --groups) shift 2 ;;
+        --login|-) shift ;;
+        --preserve-environment|-E) shift ;;
+        --) shift; break ;;
+        -*) echo "chroot wrapper: ignoring unsupported option $1" >&2; shift ;;
+        *) break ;;
+    esac
+done
+if (( $# < 1 )); then
+    echo "usage: chroot [OPTION]... NEWROOT [COMMAND [ARGS]...]" >&2
+    exit 125
+fi
+dir="$(realpath -m -- "$1")" || exit 125
+shift
+if (( $# == 0 )); then set -- /bin/bash -i; fi
+
+if [[ "$dir" == "/" ]]; then
+    if [[ -n "$userspec" ]]; then
+        exec /usr/bin/chroot.orig --userspec="$userspec" / "$@"
+    fi
+    exec /usr/bin/chroot.orig / "$@"
+fi
+
+export PROOT_CHROOT_CWD="/"
+export PROOT_CHROOT_USERSPEC="$userspec"
+exec /usr/local/bin/proot-exec "$dir" "$@"
