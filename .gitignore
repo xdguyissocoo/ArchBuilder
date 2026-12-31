@@ -1,0 +1,58 @@
+# Gradle
+/.gradle
+/build/
+
+# APK outputs
+/*.apk
+/*.apk.*
+
+# Signed APK
+*.idsig
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# Windows
+*.exe
+*.exe.manifest
+*.user
+*.aps
+*.pch
+*.vspscc
+.scc
+
+# Archives
+*.7z
+*.zip
+*.tar.gz
+*.tar.bz2
+*.tar.xz
+
+# OS specific
+.DS_Store
+Thumbs.db
+
+# Broker temp files
+/tmp/
+
+# ArchDroid specific
+/archeron-build/
+/data/data/
+
+# Git
+/.git/
+/.gitignore
+
+# Build intermediates
+/archdroid_decompiled/
+/archdroid_decompiled2/
+/recompiled_classes/
+/dex_out/
+/fixed_apk/
+/java_files.txt
+/rebuild_apk_with_classes.py
+/windows_tools/

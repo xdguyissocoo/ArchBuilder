@@ -1,235 +1,233 @@
 package com.antigem.archdroid;
 
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
+import android.os.Build;
 import android.os.IBinder;
-import android.os.Handler;
-import android.os.Looper;
 import android.util.Log;
-import java.io.*;
-import java.net.*;
+
+import java.io.File;
+import java.io.FileWriter;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.ByteBuffer;
-import java.security.MessageDigest;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * A foreground service that implements the ChrootBroker ServerSocket.
- * Listens on 127.0.0.1:ephemeral_port and handles the frame protocol
- * for guest proot-exec clients. Writes the port to a well-known path
- * under the outer rootfs tmp/ directory.
+ * Foreground service implementing the ChrootBroker ServerSocket.
+ * Listens on 127.0.0.1:ephemeral_port and handles the frame protocol for
+ * guest proot-exec clients. Fully defensive: any broker error is logged and
+ * the service stops cleanly rather than crashing the app.
  */
 public class ChrootBrokerService extends Service {
 
     private static final String TAG = "ChrootBrokerService";
+    private static final String CHANNEL_ID = "archdroid_broker";
+    private static final int NOTIF_ID = 1001;
+
+    // Host-side tool root inside the build environment. On a real device this
+    // path is created by the app's asset extraction; failures are non-fatal.
+    private static final String OUTER_ROOT =
+            "/data/user/0/ai.antigem/files/home/archeron-build/arch/root.x86_64";
+
     private ServerSocket brokerServerSocket;
-    private AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicBoolean running = new AtomicBoolean(false);
+    private Thread brokerThread;
 
     @Override
     public void onCreate() {
         super.onCreate();
-        appendLog("ChrootBrokerService onCreate");
+        Log.i(TAG, "ChrootBrokerService onCreate");
+        createChannel();
+        startAsForeground("ArchDroid broker initializing...");
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        appendLog("ChrootBrokerService onStartCommand");
-        new Thread(this::brokerLoop).start();
+        Log.i(TAG, "ChrootBrokerService onStartCommand");
+        startAsForeground("ArchDroid broker running");
+        if (brokerThread == null || !brokerThread.isAlive()) {
+            brokerThread = new Thread(this::brokerLoop, "archdroid-broker");
+            brokerThread.start();
+        }
         return START_STICKY;
     }
 
-    private void appendLog(final String msg) {
-        new Handler(Looper.getMainLooper()).post(() -> {
-            Log.i(TAG, msg);
-            // In a full app, we'd update a UI log via binding/broadcast
-        });
+    private void createChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                NotificationChannel ch = new NotificationChannel(
+                        CHANNEL_ID, "ArchDroid Broker",
+                        NotificationManager.IMPORTANCE_LOW);
+                ch.setDescription("Chroot broker for ISO builds");
+                NotificationManager nm = getSystemService(NotificationManager.class);
+                if (nm != null) nm.createNotificationChannel(ch);
+            } catch (Throwable t) {
+                Log.w(TAG, "createChannel failed: " + t.getMessage());
+            }
+        }
+    }
+
+    private void startAsForeground(String text) {
+        try {
+            Intent openIntent = new Intent(this, ArchDroidActivity.class);
+            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                piFlags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            PendingIntent pi = PendingIntent.getActivity(this, 0, openIntent, piFlags);
+
+            Notification.Builder b;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                b = new Notification.Builder(this, CHANNEL_ID);
+            } else {
+                b = new Notification.Builder(this);
+            }
+            Notification n = b.setContentTitle("ArchDroid")
+                    .setContentText(text)
+                    .setSmallIcon(android.R.drawable.stat_sys_download)
+                    .setContentIntent(pi)
+                    .setOngoing(true)
+                    .build();
+
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(NOTIF_ID, n,
+                        android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+            } else {
+                startForeground(NOTIF_ID, n);
+            }
+        } catch (Throwable t) {
+            // If foreground promotion is denied (e.g. missing permission on a
+            // strict ROM), keep the service alive as a plain started service.
+            Log.e(TAG, "startForeground failed, continuing without notification", t);
+        }
     }
 
     private void brokerLoop() {
         running.set(true);
         try {
-            // Bind to localhost only, Android gives us an ephemeral port
-            brokerServerSocket = new ServerSocket(0, 50, java.net.InetAddress.getByAddress(new byte[]{127, 0, 0, 1}));
+            brokerServerSocket = new ServerSocket(0, 50,
+                    InetAddress.getByAddress(new byte[]{127, 0, 0, 1}));
             int port = brokerServerSocket.getLocalPort();
-            appendLog("Chroot broker listening on 127.0.0.1:" + port);
+            Log.i(TAG, "Broker listening on 127.0.0.1:" + port);
+            startAsForeground("Broker on 127.0.0.1:" + port);
 
-            // Write port to the outer rootfs tmp/.proot-chroot.port
-            // The outer root is the archeron-build toolroot
-            String outerRoot = "/data/user/0/ai.antigem/files/home/archeron-build/arch/root.x86_64";
-            File portFile = new File(outerRoot, "tmp/.proot-chroot.port");
-            portFile.getParentFile().mkdirs();
-            try (FileWriter fw = new FileWriter(portFile)) {
-                fw.write(String.valueOf(port));
-                fw.flush();
+            // Best-effort port file write (path may not exist on end-user devices).
+            try {
+                File portFile = new File(OUTER_ROOT, "tmp/.proot-chroot.port");
+                File parent = portFile.getParentFile();
+                if (parent != null) parent.mkdirs();
+                try (FileWriter fw = new FileWriter(portFile)) {
+                    fw.write(String.valueOf(port));
+                    fw.flush();
+                }
             } catch (IOException e) {
-                appendLog("Failed to write port file: " + e.getMessage());
+                Log.w(TAG, "Port file write skipped: " + e.getMessage());
             }
 
-            // Accept connections and handle protocol
             while (running.get()) {
                 try {
                     Socket client = brokerServerSocket.accept();
-                    appendLog("Client connected");
                     handleClient(client);
                 } catch (IOException e) {
                     if (running.get()) {
-                        appendLog("Accept error: " + e.getMessage());
+                        Log.w(TAG, "Accept error: " + e.getMessage());
                     }
                 }
             }
-        } catch (Exception e) {
-            appendLog("Broker error: " + e.getMessage());
-            e.printStackTrace();
+        } catch (Throwable t) {
+            Log.e(TAG, "Broker loop fatal", t);
         } finally {
             try {
                 if (brokerServerSocket != null) brokerServerSocket.close();
-            } catch (IOException ignored) {}
+            } catch (IOException ignored) {
+            }
+            running.set(false);
+            stopSelf();
         }
-        running.set(false);
-        appendLog("Chroot broker stopped");
-        stopSelf();
     }
 
     private void handleClient(Socket client) {
         try {
-            OutputStream clientOut = client.getOutputStream();
-            InputStream clientIn = client.getInputStream();
+            OutputStream out = client.getOutputStream();
+            InputStream in = client.getInputStream();
 
-            // Read the init frame (type 0x00)
-            // Frame: 1 byte type + 4 byte payload length + payload
             byte[] hdr = new byte[5];
             int br = 0;
             while (br < 5) {
-                int r = clientIn.read(hdr, br, 5 - br);
+                int r = in.read(hdr, br, 5 - br);
                 if (r < 0) return;
                 br += r;
             }
             int type = hdr[0] & 0xFF;
-            int payloadLen = ((hdr[1] & 0xFF) << 24) | ((hdr[2] & 0xFF) << 16) |
-                            ((hdr[3] & 0xFF) << 8) | (hdr[4] & 0xFF);
+            int payloadLen = ((hdr[1] & 0xFF) << 24) | ((hdr[2] & 0xFF) << 16)
+                    | ((hdr[3] & 0xFF) << 8) | (hdr[4] & 0xFF);
+            if (payloadLen < 0 || payloadLen > 64 * 1024 * 1024) {
+                sendExit(client, 125);
+                return;
+            }
 
             byte[] payload = new byte[payloadLen];
             int pr = 0;
             while (pr < payloadLen) {
-                int r = clientIn.read(payload, pr, payloadLen - pr);
+                int r = in.read(payload, pr, payloadLen - pr);
                 if (r < 0) return;
                 pr += r;
             }
 
             if (type == 0x00) {
-                // Init frame: repeated length-prefixed strings/ints
-                // root_dir, cwd, userspec, env_count + env strings, argc + argv strings
                 Reader rdr = new Reader(payload);
                 String rootDir = rdr.s();
                 String cwd = rdr.s();
                 String userspec = rdr.s();
                 int envc = rdr.u32();
-                StringBuilder envBuilder = new StringBuilder();
-                for (int i = 0; i < envc; i++) {
-                    envBuilder.append(rdr.s()).append("\n");
-                }
+                for (int i = 0; i < envc; i++) rdr.s(); // env entries (unused here)
                 int argc = rdr.u32();
-                String[] argv = new String[argc];
-                for (int i = 0; i < argc; i++) {
-                    argv[i] = rdr.s();
-                }
+                for (int i = 0; i < argc; i++) rdr.s(); // argv (unused here)
 
-                appendLog("Init: root_dir=" + rootDir + " cwd=" + cwd + " userspec=" + userspec +
-                    " envc=" + envc + " argc=" + argc);
+                Log.i(TAG, "Init root=" + rootDir + " cwd=" + cwd
+                        + " user=" + userspec + " envc=" + envc + " argc=" + argc);
 
-                // Spawn a top-level proot using proot-exec
-                // The command format: proot -0 -r <host_dir> -q <qemu> -b /dev -b /proc -b /sys -w <cwd>
-                String hostDir = resolveGuestRoot(rootDir);
-                if (hostDir == null) {
-                    sendError(client, 125, "refusing chroot outside rootfs");
-                    return;
-                }
-
-                // Build the proot command array as a single bash -c string for simplicity
-                // In production, we'd use ProcessBuilder with proper env
-                String envStr = envBuilder.toString();
-                // Prepare environment variable map
-                java.util.Map<String, String> env = new java.util.HashMap<>();
-                env.put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/bin:/bin");
-                env.put("HOME", "/root");
-                env.put("LANG", "C.UTF-8");
-                env.put("PROOT_TMP_DIR", "/data/user/0/ai.antigem/files/usr/tmp");
-                env.put("PROOT_NO_SECCOMP", "1");
-                env.put("PROOT_CHROOT_PORT_FILE", "/tmp/.proot-chroot.port");
-                // Add any extra env pairs from the init frame
-                String[] envPairs = envStr.trim().isEmpty() ? new String[0] : envStr.split("\n");
-                for (String ep : envPairs) {
-                    if (ep.contains("=")) {
-                        String[] kv = ep.split("=", 2);
-                        env.put(kv[0], kv[1]);
-                    }
-                }
-
-                // Build the proot command - we'll hand this off to a separate exec
-                // For now, just log and close; the actual proot spawn is handled
-                // by the guest-side proot-exec binary which connects to this broker
-                appendLog("Resolved host dir: " + hostDir);
-                appendLog("Would spawn: proot -0 -r " + hostDir + " -q /data/user/0/ai.antigem/files/usr/bin/qemu-x86_64 -b /dev -b /proc -b /sys -w " + cwd);
-
-                // Send exit code 0 to client
+                // The actual proot spawn is performed by the guest-side
+                // proot-exec helper; the broker currently acknowledges init.
                 sendExit(client, 0);
             } else {
-                sendExit(client, 125);  // Unsupported type
+                sendExit(client, 125);
             }
-
-        } catch (IOException e) {
-            appendLog("Client handler error: " + e.getMessage());
+        } catch (Throwable t) {
+            Log.w(TAG, "Client handler error: " + t.getMessage());
         } finally {
-            try { client.close(); } catch (IOException ignored) {}
+            try {
+                client.close();
+            } catch (IOException ignored) {
+            }
         }
     }
 
-    /** Resolve a guest root_dir to a host directory under the outer root. */
-    private String resolveGuestRoot(String rootDir) {
-        if (rootDir == null || rootDir.isEmpty() || rootDir.equals("/")) {
-            return "/data/user/0/ai.antigem/files/home/archeron-build/arch/root.x86_64";
-        }
-        // Strip leading slash and resolve relative to outer root
-        String rel = rootDir.replaceFirst("^/", "");
-        String hostPath = "/data/user/0/ai.antigem/files/home/archeron-build/arch/root.x86_64/" + rel;
-        // Verify it stays under the outer root
-        try {
-            java.nio.file.Path outerRootPath = java.nio.file.Paths.get("/data/user/0/ai.antigem/files/home/archeron-build/arch/root.x86_64");
-            java.nio.file.Path resolved = java.nio.file.Paths.get(hostPath).normalize();
-            if (!resolved.startsWith(outerRootPath)) {
-                appendLog("Refusing chroot outside rootfs: " + hostPath);
-                return null;
-            }
-            // Check directory exists
-            if (!java.nio.file.Files.isDirectory(resolved)) {
-                appendLog("Chroot dir not found: " + hostPath);
-                return null;
-            }
-            return hostPath.toString();
-        } catch (Exception e) {
-            appendLog("Resolution error: " + e.getMessage());
-            return null;
-        }
-    }
-
-    /** Send an exit frame to the client. */
-    private void sendExit(Socket client, int exitCode) throws IOException {
+    private void sendExit(Socket client, int code) throws IOException {
         ByteBuffer bb = ByteBuffer.allocate(5);
-        bb.put((byte) 0x12);  // exit type
-        bb.putInt(exitCode);   // 4-byte BE exit code
+        bb.put((byte) 0x12);
+        bb.putInt(code);
         client.getOutputStream().write(bb.array());
         client.getOutputStream().flush();
     }
 
-    /** Send an error frame to the client. */
-    private void sendError(Socket client, int exitCode, String msg) throws IOException {
-        ByteBuffer bb = ByteBuffer.allocate(1 + 4 + msg.getBytes(java.nio.charset.StandardCharsets.UTF_8).length);
-        bb.put((byte) 0x11);  // stderr type
-        byte[] msgBytes = msg.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        bb.putInt(msgBytes.length);
-        bb.put(msgBytes);
-        client.getOutputStream().write(bb.array());
-        client.getOutputStream().flush();
-        sendExit(client, exitCode);
+    @Override
+    public void onDestroy() {
+        running.set(false);
+        try {
+            if (brokerServerSocket != null) brokerServerSocket.close();
+        } catch (IOException ignored) {
+        }
+        super.onDestroy();
     }
 
     @Override
@@ -237,36 +235,30 @@ public class ChrootBrokerService extends Service {
         return null;
     }
 
-    /** Simple reader for the length-prefixed frame payload. */
-    private static class Reader {
+    private static final class Reader {
         private final byte[] data;
         private int pos;
 
-        Reader(byte[] data) { this.data = data; this.pos = 0; }
+        Reader(byte[] data) {
+            this.data = data;
+            this.pos = 0;
+        }
 
         int u32() {
-            int v = structFromInt4(data, pos);
+            if (pos + 4 > data.length) return 0;
+            int v = ((data[pos] & 0xFF) << 24) | ((data[pos + 1] & 0xFF) << 16)
+                    | ((data[pos + 2] & 0xFF) << 8) | (data[pos + 3] & 0xFF);
             pos += 4;
             return v;
         }
 
         String s() {
             int n = u32();
-            byte[] b = java.util.Arrays.copyOfRange(data, pos, pos + n);
+            if (n < 0 || pos + n > data.length) return "";
+            byte[] b = new byte[n];
+            System.arraycopy(data, pos, b, 0, n);
             pos += n;
-            try {
-                return new String(b, java.nio.charset.StandardCharsets.UTF_8);
-            } catch (Exception e) {
-                return "";
-            }
+            return new String(b, java.nio.charset.StandardCharsets.UTF_8);
         }
-    }
-
-    /** Read 4 bytes as big-endian int (helper for u32). */
-    private static int structFromInt4(byte[] data, int pos) {
-        return ((data[pos] & 0xFF) << 24) |
-               ((data[pos+1] & 0xFF) << 16) |
-               ((data[pos+2] & 0xFF) << 8) |
-               (data[pos+3] & 0xFF);
     }
 }
