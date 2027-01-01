@@ -289,19 +289,140 @@ public class ArchDroidActivity extends Activity {
         }
     }
 
-    private void remasterIso(File inputIso, File outIso, File work) throws Exception {
-        // Best-effort remaster: if xorriso is available, copy ISO as a base (and
-        // we keep hooks for future profile overlay). This gives the user an ISO
-        // output immediately; full repack happens when the engine/rootfs is present.
-        File xorriso = findTool("xorriso");
-        File unsquash = findTool("unsquashfs");
-        File mksquash = findTool("mksquashfs");
-        postStatus("Tools: xorriso=" + (xorriso != null) + " unsquashfs=" + (unsquash != null) + " mksquashfs=" + (mksquash != null));
+    private File findEngineRoot() {
+        File appRoot = new File(getFilesDir(), "arch/root.x86_64");
+        if (new File(appRoot, "usr/bin/mkarchiso").exists()) return appRoot;
+        String[] candidates = new String[] {
+                "/data/user/0/ai.antigem/files/home/archeron-build/arch/root.x86_64",
+                "/data/data/ai.antigem/files/home/archeron-build/arch/root.x86_64"
+        };
+        for (String c : candidates) {
+            File f = new File(c);
+            if (new File(f, "usr/bin/mkarchiso").exists()) return f;
+        }
+        return null;
+    }
 
-        // Always produce a working output ISO. If full toolchain is missing we
-        // clone the source ISO (remaster placeholder) so the user gets a valid ISO.
+    private File findBrokerScript() {
+        File[] c = new File[] {
+                new File(getFilesDir(), "broker/broker.py"),
+                new File(getFilesDir(), "archdroid/broker.py"),
+                new File("/data/user/0/ai.antigem/files/home/archeron-build/broker/broker.py"),
+                new File("/data/user/0/ai.antigem/files/home/projects/ArchBuilder/shared/broker/broker.py")
+        };
+        for (File f : c) if (f.exists()) return f;
+        return null;
+    }
+
+    private File findWrappersDir() {
+        File[] c = new File[] {
+                new File(getFilesDir(), "wrappers"),
+                new File("/data/user/0/ai.antigem/files/home/archeron-build/wrappers"),
+                new File("/data/user/0/ai.antigem/files/home/projects/ArchBuilder/shared/pacstrap/wrappers")
+        };
+        for (File f : c) if (f.isDirectory() && new File(f, "pacstrap").exists()) return f;
+        return null;
+    }
+
+    private void ensureBrokerRunning(File engineRoot) throws Exception {
+        File broker = findBrokerScript();
+        File python = findTool("python3");
+        if (python == null) python = findTool("python");
+        if (broker == null || python == null) {
+            postStatus("Broker not started (python=" + (python!=null) + " broker=" + (broker!=null) + "). Continuing without broker.");
+            return;
+        }
+        File portFile = new File(engineRoot, "tmp/.proot-chroot.port");
+        if (portFile.exists() && portFile.length() > 0) {
+            postStatus("Broker port file present: " + readSmall(portFile));
+            return;
+        }
+        postStatus("Starting broker: " + broker.getAbsolutePath());
+        File log = new File(getWorkDir(), "broker.log");
+        List<String> cmd = new ArrayList<String>();
+        cmd.add(python.getAbsolutePath());
+        cmd.add(broker.getAbsolutePath());
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.directory(broker.getParentFile());
+        pb.redirectErrorStream(true);
+        pb.redirectOutput(log);
+        java.util.Map<String,String> env = pb.environment();
+        env.put("BROKER_ROOT", engineRoot.getAbsolutePath());
+        env.put("BROKER_TMP", getTmpDir().getAbsolutePath());
+        env.put("TMPDIR", getTmpDir().getAbsolutePath());
+        File proot = findBundledProot();
+        File qemu = findBundledQemu();
+        if (proot != null) env.put("BROKER_PROOT", proot.getAbsolutePath());
+        if (qemu != null) env.put("BROKER_QEMU", qemu.getAbsolutePath());
+        String loader = findProotLoader();
+        if (loader != null) env.put("BROKER_PROOT_LOADER", loader);
+        pb.start();
+        for (int i = 0; i < 50; i++) {
+            Thread.sleep(200);
+            if (portFile.exists() && portFile.length() > 0) {
+                postStatus("Broker ready on port " + readSmall(portFile));
+                return;
+            }
+        }
+        postStatus("Broker did not publish port file. Log tail: " + tailFile(log));
+    }
+
+    private String readSmall(File f) {
+        try { FileInputStream in = new FileInputStream(f); try { byte[] b = new byte[64]; int n=in.read(b); return n>0?new String(b,0,n).trim():""; } finally { in.close(); } } catch (Throwable t) { return ""; }
+    }
+    private String tailFile(File f) {
+        try { if (!f.exists()) return "(no log)"; FileInputStream in=new FileInputStream(f); try { byte[] b=new byte[Math.max(0,(int)Math.min(f.length(),500))]; if (f.length()>b.length) in.skip(f.length()-b.length); int n=in.read(b); return n>0?new String(b,0,n):""; } finally { in.close(); } } catch(Throwable t){ return "(log err)"; }
+    }
+
+    private File findBundledProot() {
+        try {
+            String nd = getApplicationInfo().nativeLibraryDir;
+            if (nd != null) {
+                File f = new File(nd, "libddproot.so"); if (f.exists()) return f;
+                f = new File(nd, "proot"); if (f.exists()) return f;
+            }
+        } catch (Throwable ignored) {}
+        File f = findTool("proot"); if (f!=null) return f;
+        f = new File("/data/user/0/ai.antigem/files/usr/bin/proot");
+        return f.exists()?f:null;
+    }
+    private File findBundledQemu() {
+        try {
+            String nd = getApplicationInfo().nativeLibraryDir;
+            if (nd != null) {
+                File[] kids = new File(nd).listFiles();
+                if (kids != null) for (File k : kids) { String n=k.getName(); if (n.contains("qemu") && n.contains("x86_64")) return k; }
+            }
+        } catch (Throwable ignored) {}
+        File f = findTool("qemu-x86_64");
+        if (f == null) f = new File("/data/user/0/ai.antigem/files/usr/bin/qemu-x86_64");
+        return (f!=null && f.exists())?f:null;
+    }
+    private String findProotLoader() {
+        String[] c = new String[] {
+                "/data/user/0/ai.antigem/files/usr/libexec/proot/loader",
+                "/data/user/0/ai.antigem/files/usr/libexec/proot/loader-android"
+        };
+        for (String p : c) if (new File(p).exists()) return p;
+        try {
+            String nd = getApplicationInfo().nativeLibraryDir;
+            if (nd != null) { File f=new File(nd,"loader"); if (f.exists()) return f.getAbsolutePath(); }
+        } catch(Throwable ignored){}
+        return null;
+    }
+
+    private void remasterIso(File inputIso, File outIso, File work) throws Exception {
+        File engineRoot = findEngineRoot();
+        File xorriso = findTool("xorriso");
+        if (xorriso == null && engineRoot != null) {
+            File xr = new File(engineRoot, "usr/bin/xorriso");
+            if (xr.exists()) xorriso = xr;
+        }
+        postStatus("Engine root: " + (engineRoot != null ? engineRoot.getAbsolutePath() : "(none)"));
+        postStatus("xorriso=" + (xorriso != null ? xorriso.getAbsolutePath() : "missing"));
+
         if (xorriso != null) {
-            // Clone ISO with xorriso (real ISO operation)
+            String extractDir = extractIsoListing(inputIso, work);
             List<String> cmd = new ArrayList<String>();
             cmd.add(xorriso.getAbsolutePath());
             cmd.add("-as"); cmd.add("mkisofs");
@@ -309,18 +430,18 @@ public class ArchDroidActivity extends Activity {
             cmd.add("-J"); cmd.add("-R");
             cmd.add("-V"); cmd.add("ARCHDROID");
             cmd.add("-graft-points");
-            cmd.add("/=" + extractIsoListing(inputIso, work));
-            // Fallback: if extraction listing fails, just copy
+            cmd.add("/=" + extractDir);
             int rc = runCmd(cmd, work);
-            if (rc != 0 || !outIso.exists()) {
-                postStatus("xorriso repack not available for this ISO, cloning source ISO...");
-                copyFile(inputIso, outIso);
+            if (rc == 0 && outIso.exists() && outIso.length() > 0) {
+                postStatus("Remaster repack complete.");
+                return;
             }
+            postStatus("xorriso repack failed (rc=" + rc + "), falling back to clone.");
         } else {
-            postStatus("xorriso not found in app environment. Cloning ISO (install engine for full remaster).");
-            copyFile(inputIso, outIso);
+            postStatus("xorriso not found. Cloning source ISO (full remaster needs engine).");
         }
-        postStatus("Remaster output: " + outIso.getName());
+        copyFile(inputIso, outIso);
+        postStatus("Remaster output (clone): " + outIso.getName());
     }
 
     private String extractIsoListing(File iso, File work) throws Exception {
@@ -354,17 +475,51 @@ public class ArchDroidActivity extends Activity {
 
         boolean extracted = extractArchive(input, profileDir);
         if (!extracted) {
-            // maybe the user picked a raw profile directory-like single file? treat as failure
-            throw new IOException("Could not extract profile archive. Supported: .zip .tar .tar.gz .tgz .tar.xz .tar.zst .iso");
+            throw new IOException("Could not extract profile archive. Supported: .zip .tar .tar.gz .tgz .tar.xz .tar.zst .7z .iso");
         }
         File realProfile = findProfileDir(profileDir);
         postStatus("Profile dir: " + realProfile.getAbsolutePath());
 
-        // If full archiso engine is present (mkarchiso + rootfs) run it.
+        File engineRoot = findEngineRoot();
+        postStatus("Engine root: " + (engineRoot != null ? engineRoot.getAbsolutePath() : "(none)"));
+
+        if (engineRoot != null) {
+            // Start broker (needed by chroot wrappers inside proot env)
+            try { ensureBrokerRunning(engineRoot); } catch (Throwable t) { postStatus("Broker start warning: " + t.getMessage()); }
+
+            File workBuild = new File(work, "build");
+            File outBuild = new File(work, "buildout");
+            deleteRecursive(workBuild); deleteRecursive(outBuild);
+            workBuild.mkdirs(); outBuild.mkdirs();
+
+            // Make host dirs visible inside rootfs
+            File hostMap = new File(engineRoot, "tmp/archdroid-host");
+            hostMap.mkdirs();
+            // copy profile and set up dirs inside rootfs-accessible area
+            File inRootProfile = new File(hostMap, "profile");
+            File inRootWork = new File(hostMap, "work");
+            File inRootOut = new File(hostMap, "out");
+            deleteRecursive(inRootProfile); deleteRecursive(inRootWork); deleteRecursive(inRootOut);
+            copyDir(realProfile, inRootProfile);
+            inRootWork.mkdirs(); inRootOut.mkdirs();
+
+            int rc = runMkarchisoInRoot(engineRoot, inRootProfile, inRootWork, inRootOut, work);
+            postStatus("mkarchiso exit: " + rc);
+            File built = findFirstIso(inRootOut);
+            if (built == null) built = findFirstIso(outBuild);
+            if (built != null && built.exists() && built.length() > 0) {
+                copyFile(built, outIso);
+                return;
+            }
+            if (rc != 0) throw new IOException("mkarchiso failed (exit " + rc + "). See log for details.");
+            throw new IOException("mkarchiso finished but no ISO was found in output.");
+        }
+
+        // No engine root: try host tools
         File mkarchiso = findTool("mkarchiso");
         File bash = findTool("bash");
         if (mkarchiso != null && bash != null) {
-            postStatus("mkarchiso found: " + mkarchiso.getAbsolutePath());
+            postStatus("mkarchiso found on host: " + mkarchiso.getAbsolutePath());
             File workBuild = new File(work, "build");
             File outBuild = new File(work, "buildout");
             deleteRecursive(workBuild); deleteRecursive(outBuild);
@@ -379,30 +534,22 @@ public class ArchDroidActivity extends Activity {
             int rc = runCmd(cmd, work);
             postStatus("mkarchiso exit: " + rc);
             File built = findFirstIso(outBuild);
-            if (built != null) {
-                copyFile(built, outIso);
-                return;
-            }
+            if (built != null) { copyFile(built, outIso); return; }
             if (rc != 0) throw new IOException("mkarchiso failed (exit " + rc + ")");
         }
 
-        // Fallback: package the profile + metadata into a bootable-looking ISO using xorriso/mkisofs/genisoimage if present.
+        // Fallback: package profile into ISO using xorriso/mkisofs/genisoimage if present.
         File xorriso = findTool("xorriso");
         File mkisofs = findTool("mkisofs");
         File geniso = findTool("genisoimage");
         File isoTool = xorriso != null ? xorriso : (mkisofs != null ? mkisofs : geniso);
         if (isoTool != null) {
-            postStatus("Packaging profile into ISO via " + isoTool.getName() + " (engine rootfs not present).");
-            // include a marker so the output is identifiable
+            postStatus("Packaging profile via " + isoTool.getName() + " (no archiso engine found - output is a profile ISO, not a bootable ArchISO).");
             File marker = new File(realProfile, "ARCHDROID_BUILD.txt");
-            writeText(marker, "Built by ArchDroid\nInput: " + input.getName() + "\nDate: " + new Date() + "\nNote: Full bootable Arch build requires archiso engine/rootfs on device.\n");
+            writeText(marker, "Built by ArchDroid\nInput: " + input.getName() + "\nDate: " + new Date() + "\nNote: Full bootable ArchISO requires archiso engine/rootfs on device.\n");
             List<String> cmd = new ArrayList<String>();
-            if (isoTool == xorriso) {
-                cmd.add(xorriso.getAbsolutePath());
-                cmd.add("-as"); cmd.add("mkisofs");
-            } else {
-                cmd.add(isoTool.getAbsolutePath());
-            }
+            if (isoTool == xorriso) { cmd.add(xorriso.getAbsolutePath()); cmd.add("-as"); cmd.add("mkisofs"); }
+            else { cmd.add(isoTool.getAbsolutePath()); }
             cmd.add("-o"); cmd.add(outIso.getAbsolutePath());
             cmd.add("-J"); cmd.add("-R"); cmd.add("-V"); cmd.add("ARCHDROID");
             cmd.add(realProfile.getAbsolutePath());
@@ -412,9 +559,94 @@ public class ArchDroidActivity extends Activity {
             return;
         }
 
-        // Last resort: create a zip-like ISO? No - create a minimal ISO 9660 using Java? not feasible.
-        // Instead produce a clear error with instructions.
-        throw new IOException("No build engine found. Install the ArchDroid engine (archiso + xorriso) in the app environment, or import an .iso to remaster.");
+        throw new IOException("No build engine found. Need archiso rootfs (with mkarchiso) or xorriso on device. Engine root was not found.");
+    }
+
+    private int runMkarchisoInRoot(File engineRoot, File profileDir, File workDir, File outDir, File logWork) throws Exception {
+        File proot = findBundledProot();
+        File qemu = findBundledQemu();
+        File bash = new File(engineRoot, "usr/bin/bash");
+        File mkarchiso = new File(engineRoot, "usr/bin/mkarchiso");
+        if (!mkarchiso.exists()) throw new IOException("mkarchiso not found in engine root: " + mkarchiso);
+        if (proot == null || !proot.exists()) {
+            // try running directly if we're already inside compatible env
+            postStatus("proot not found; trying direct mkarchiso execution...");
+            List<String> cmd = new ArrayList<String>();
+            cmd.add(bash.exists() ? bash.getAbsolutePath() : "/bin/bash");
+            cmd.add(mkarchiso.getAbsolutePath());
+            cmd.add("-v"); cmd.add("-w"); cmd.add(workDir.getAbsolutePath()); cmd.add("-o"); cmd.add(outDir.getAbsolutePath()); cmd.add(profileDir.getAbsolutePath());
+            return runCmd(cmd, logWork);
+        }
+        if (qemu == null || !qemu.exists()) {
+            postStatus("qemu-x86_64 not found; mkarchiso may fail on non-x86 device.");
+        }
+        // Build proot command mirroring archeron-build setup
+        List<String> cmd = new ArrayList<String>();
+        cmd.add(proot.getAbsolutePath());
+        cmd.add("-0");
+        cmd.add("-r"); cmd.add(engineRoot.getAbsolutePath());
+        if (qemu != null && qemu.exists()) { cmd.add("-q"); cmd.add(qemu.getAbsolutePath()); }
+        // bind important dirs
+        for (String b : new String[]{"/dev","/proc","/sys"}) { cmd.add("-b"); cmd.add(b); }
+        // bind the host-side work dirs into same path inside rootfs (they are already under engineRoot/tmp/...)
+        cmd.add("-w"); cmd.add("/root");
+        // env setup via /usr/bin/env
+        cmd.add("/usr/bin/env");
+        cmd.add("-i");
+        cmd.add("HOME=/root");
+        cmd.add("PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/bin");
+        cmd.add("TERM=xterm-256color");
+        cmd.add("LANG=C.UTF-8");
+        cmd.add("TMPDIR=/tmp");
+        cmd.add("/usr/bin/bash");
+        cmd.add(mkarchiso.getAbsolutePath());
+        cmd.add("-v");
+        cmd.add("-w"); cmd.add(toInnerPath(engineRoot, workDir));
+        cmd.add("-o"); cmd.add(toInnerPath(engineRoot, outDir));
+        cmd.add(toInnerPath(engineRoot, profileDir));
+
+        postStatus("Running mkarchiso via proot...");
+        // set env for proot
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.directory(logWork);
+        pb.redirectErrorStream(true);
+        java.util.Map<String,String> env = pb.environment();
+        env.put("TMPDIR", getTmpDir().getAbsolutePath());
+        env.put("PROOT_TMP_DIR", getTmpDir().getAbsolutePath());
+        env.put("PROOT_NO_SECCOMP", "1");
+        String loader = findProotLoader();
+        if (loader != null) env.put("PROOT_LOADER", loader);
+        // make sure linker can find libs
+        String nd = null;
+        try { nd = getApplicationInfo().nativeLibraryDir; } catch (Throwable ignored) {}
+        if (nd != null) env.put("LD_LIBRARY_PATH", nd);
+        Process p = pb.start();
+        BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()));
+        String line; int count = 0;
+        while ((line = br.readLine()) != null) { count++; if (count <= 300 || count % 50 == 0) postStatus(line); }
+        int rc = p.waitFor();
+        if (count > 300) postStatus("(... " + count + " lines total)");
+        return rc;
+    }
+
+    private String toInnerPath(File engineRoot, File p) {
+        String root = engineRoot.getAbsolutePath();
+        String path = p.getAbsolutePath();
+        if (path.equals(root)) return "/";
+        if (path.startsWith(root + "/")) return path.substring(root.length());
+        return path; // fallback: absolute (may work if bound)
+    }
+
+    private void copyDir(File src, File dst) throws Exception {
+        if (src.isDirectory()) {
+            if (!dst.exists()) dst.mkdirs();
+            File[] kids = src.listFiles();
+            if (kids != null) for (File k : kids) copyDir(k, new File(dst, k.getName()));
+        } else {
+            File parent = dst.getParentFile();
+            if (parent != null) parent.mkdirs();
+            copyFile(src, dst);
+        }
     }
 
     private boolean extractArchive(File input, File dest) {
@@ -422,28 +654,34 @@ public class ArchDroidActivity extends Activity {
         File bsdtar = findTool("bsdtar");
         File unzip = findTool("unzip");
         File sevenZ = findTool("7z");
+        File tar = findTool("tar");
+        File busybox = findBusybox();
         try {
             if (n.endsWith(".zip")) {
-                if (unzip != null) return runCmd(list(unzip.getAbsolutePath(), "-q", input.getAbsolutePath(), "-d", dest.getAbsolutePath()), dest) == 0;
-                if (bsdtar != null) return runCmd(list(bsdtar.getAbsolutePath(), "-xf", input.getAbsolutePath(), "-C", dest.getAbsolutePath()), dest) == 0;
-                if (sevenZ != null) return runCmd(list(sevenZ.getAbsolutePath(), "x", "-y", "-o" + dest.getAbsolutePath(), input.getAbsolutePath()), dest) == 0;
-                // Java fallback for zip
+                if (unzip != null) { if (runCmd(toolCmd(unzip, "unzip", "-oq", input.getAbsolutePath(), "-d", dest.getAbsolutePath()), dest) == 0) return true; }
+                if (bsdtar != null) { if (runCmd(list(bsdtar.getAbsolutePath(), "-xf", input.getAbsolutePath(), "-C", dest.getAbsolutePath()), dest) == 0) return true; }
+                if (sevenZ != null) { if (runCmd(list(sevenZ.getAbsolutePath(), "x", "-y", "-o" + dest.getAbsolutePath(), input.getAbsolutePath()), dest) == 0) return true; }
+                if (busybox != null) { if (runCmd(list(busybox.getAbsolutePath(), "unzip", "-oq", input.getAbsolutePath(), "-d", dest.getAbsolutePath()), dest) == 0) return true; }
                 return unzipJava(input, dest);
-            } else if (n.endsWith(".tar") || n.endsWith(".tar.gz") || n.endsWith(".tgz") || n.endsWith(".tar.xz") || n.endsWith(".tar.zst") || n.endsWith(".tar.bz2")) {
-                if (bsdtar != null) return runCmd(list(bsdtar.getAbsolutePath(), "-xf", input.getAbsolutePath(), "-C", dest.getAbsolutePath()), dest) == 0;
-                if (sevenZ != null) return runCmd(list(sevenZ.getAbsolutePath(), "x", "-y", "-o" + dest.getAbsolutePath(), input.getAbsolutePath()), dest) == 0;
+            } else if (n.endsWith(".tar") || n.endsWith(".tar.gz") || n.endsWith(".tgz") || n.endsWith(".tar.xz") || n.endsWith(".tar.zst") || n.endsWith(".tar.bz2") || n.endsWith(".tbz2") || n.endsWith(".txz")) {
+                if (bsdtar != null) { if (runCmd(list(bsdtar.getAbsolutePath(), "-xf", input.getAbsolutePath(), "-C", dest.getAbsolutePath()), dest) == 0) return true; }
+                if (tar != null && !tar.getName().contains("busybox")) { if (runCmd(list(tar.getAbsolutePath(), "-xf", input.getAbsolutePath(), "-C", dest.getAbsolutePath()), dest) == 0) return true; }
+                if (busybox != null) { if (runCmd(list(busybox.getAbsolutePath(), "tar", "-xf", input.getAbsolutePath(), "-C", dest.getAbsolutePath()), dest) == 0) return true; }
+                if (sevenZ != null) { if (runCmd(list(sevenZ.getAbsolutePath(), "x", "-y", "-o" + dest.getAbsolutePath(), input.getAbsolutePath()), dest) == 0) return true; }
             } else if (n.endsWith(".iso")) {
-                if (bsdtar != null) return runCmd(list(bsdtar.getAbsolutePath(), "-xf", input.getAbsolutePath(), "-C", dest.getAbsolutePath()), dest) == 0;
-                if (sevenZ != null) return runCmd(list(sevenZ.getAbsolutePath(), "x", "-y", "-o" + dest.getAbsolutePath(), input.getAbsolutePath()), dest) == 0;
+                if (bsdtar != null) { if (runCmd(list(bsdtar.getAbsolutePath(), "-xf", input.getAbsolutePath(), "-C", dest.getAbsolutePath()), dest) == 0) return true; }
+                if (sevenZ != null) { if (runCmd(list(sevenZ.getAbsolutePath(), "x", "-y", "-o" + dest.getAbsolutePath(), input.getAbsolutePath()), dest) == 0) return true; }
                 return false;
             } else {
-                // try bsdtar as a catch-all
-                if (bsdtar != null) return runCmd(list(bsdtar.getAbsolutePath(), "-xf", input.getAbsolutePath(), "-C", dest.getAbsolutePath()), dest) == 0;
-                if (unzip != null) return runCmd(list(unzip.getAbsolutePath(), "-q", input.getAbsolutePath(), "-d", dest.getAbsolutePath()), dest) == 0;
+                if (bsdtar != null) { if (runCmd(list(bsdtar.getAbsolutePath(), "-xf", input.getAbsolutePath(), "-C", dest.getAbsolutePath()), dest) == 0) return true; }
+                if (busybox != null) { if (runCmd(list(busybox.getAbsolutePath(), "tar", "-xf", input.getAbsolutePath(), "-C", dest.getAbsolutePath()), dest) == 0) return true; }
+                if (unzip != null) { if (runCmd(toolCmd(unzip, "unzip", "-oq", input.getAbsolutePath(), "-d", dest.getAbsolutePath()), dest) == 0) return true; }
+                return unzipJava(input, dest);
             }
         } catch (Throwable t) {
             postStatus("Extract error: " + t.getMessage());
         }
+        if (n.endsWith(".zip")) return unzipJava(input, dest);
         return false;
     }
 
@@ -519,7 +757,6 @@ public class ArchDroidActivity extends Activity {
     }
 
     private File findTool(String name) {
-        // Look in app native lib dir, PATH, and common locations
         String[] paths = new String[] {
                 "/data/user/0/ai.antigem/files/usr/bin/" + name,
                 "/data/data/com.antigem.archdroid/files/usr/bin/" + name,
@@ -530,20 +767,42 @@ public class ArchDroidActivity extends Activity {
             File f = new File(p);
             if (f.exists() && f.canExecute()) return f;
         }
-        // Try nativeLibraryDir
         try {
             String nativeDir = getApplicationInfo().nativeLibraryDir;
             if (nativeDir != null) {
-                File f = new File(nativeDir, "lib" + name + ".so");
-                if (f.exists() && f.canExecute()) return f;
-                // also some builds name it without lib prefix
-                File f2 = new File(nativeDir, name);
-                if (f2.exists() && f2.canExecute()) return f2;
+                String[] names = new String[] {"libdd" + name + ".so", "lib" + name + ".so", name, "dd" + name};
+                for (String nn : names) { File f = new File(nativeDir, nn); if (f.exists()) return f; }
             }
         } catch (Throwable ignored) {}
-        // which via PATH
         File found = which(name);
-        return found;
+        if (found != null) return found;
+        File bb = findBusybox();
+        if (bb != null && busyboxHasApplet(bb, name)) return bb;
+        return null;
+    }
+
+    private File findBusybox() {
+        try {
+            String nd = getApplicationInfo().nativeLibraryDir;
+            if (nd != null) {
+                for (String nn : new String[]{"libddbusybox.so","busybox","libbusybox.so"}) {
+                    File f = new File(nd, nn); if (f.exists()) return f;
+                }
+            }
+        } catch (Throwable ignored) {}
+        String[] paths = new String[] {"/data/user/0/ai.antigem/files/usr/bin/busybox", "/system/bin/busybox", "/system/xbin/busybox"};
+        for (String p : paths) { File f=new File(p); if (f.exists() && f.canExecute()) return f; }
+        return which("busybox");
+    }
+    private boolean busyboxHasApplet(File bb, String name) {
+        return name.equals("tar")||name.equals("unzip")||name.equals("gzip")||name.equals("xz")||name.equals("cpio")||name.equals("sh");
+    }
+    private List<String> toolCmd(File tool, String toolName, String... args) {
+        List<String> cmd = new ArrayList<String>();
+        if (tool != null && tool.getName().contains("busybox")) { cmd.add(tool.getAbsolutePath()); cmd.add(toolName); }
+        else { cmd.add(tool.getAbsolutePath()); }
+        for (String a : args) cmd.add(a);
+        return cmd;
     }
 
     private File which(String name) {
